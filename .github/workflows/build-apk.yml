@@ -1,0 +1,53 @@
+name: Podepsané APK
+
+# Spouští se ručně (Actions -> Podepsané APK -> Run workflow).
+# Původní android-ci.yml jede na tagy a zakládá GitHub release v původním
+# repozitáři, na což fork nemá oprávnění. Tenhle workflow release neřeší —
+# jen sestaví, podepíše a přiloží APK jako artefakt ke stažení.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Rozbalit podpisový klíč ze secrets
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/app/release.jks
+
+      - name: Sestavit a podepsat
+        working-directory: android
+        # Hesla jdou jako gradle vlastnosti — tak si je čte
+        # signingConfigs v android/app/build.gradle.kts.
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease \
+            -PsigningStorePassword="${{ secrets.KEYSTORE_PASSWORD }}" \
+            -PsigningKeyAlias="${{ secrets.KEY_ALIAS }}" \
+            -PsigningKeyPassword="${{ secrets.KEY_PASSWORD }}"
+
+      - name: Zkontrolovat, že APK je opravdu podepsané
+        run: |
+          set -e
+          shopt -s nullglob
+          APKS=(android/app/build/outputs/apk/release/*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then echo "Žádné APK nevzniklo"; exit 1; fi
+          BT=$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)
+          for apk in "${APKS[@]}"; do
+            echo "=== $apk ==="
+            "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs "$apk" \
+              | grep -E 'Signer #1 certificate (DN|SHA-256)'
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisperpp-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
