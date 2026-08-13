@@ -3,7 +3,7 @@ name: Podepsané APK
 # Spouští se ručně (Actions -> Podepsané APK -> Run workflow).
 # Původní android-ci.yml jede na tagy a zakládá GitHub release v původním
 # repozitáři, na což fork nemá oprávnění. Tenhle workflow release neřeší —
-# jen sestaví, podepíše a přiloží APK jako artefakt ke stažení.
+# jen sestaví, podepíše, ověří podpis a přiloží APK jako artefakt.
 on:
   workflow_dispatch:
 
@@ -19,18 +19,43 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Rozbalit podpisový klíč ze secrets
-        # `tr -d` je tu schválně: secret se nahrával z Windows PowerShellu,
-        # takže v base64 mohou být CR a zalomení řádků — base64 -d na nich
-        # spadne s "invalid input".
+      # Secrets se nahrávaly z Windows PowerShellu, který k hodnotám umí
+      # přilepit CR a zalomení řádku. Očistíme je jednou tady a dál pracujeme
+      # jen s očištěnými hodnotami — jinak spadne base64 i heslo ke keystore.
+      - name: Připravit podpisový klíč
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\r\n \t' | base64 -d > android/app/release.jks
+          set -euo pipefail
+          clean() { printf '%s' "$1" | tr -d '\r\n \t'; }
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n \t' | base64 -d > android/app/release.jks
           SIZE=$(stat -c%s android/app/release.jks)
           echo "keystore: $SIZE B"
-          if [ "$SIZE" -lt 1000 ]; then echo "Keystore je podezřele malý — secret je nejspíš poškozený."; exit 1; fi
-          keytool -list -keystore android/app/release.jks \
-            -storepass "${{ secrets.KEYSTORE_PASSWORD }}" >/dev/null \
-            && echo "keystore se otevřel, heslo souhlasí"
+          if [ "$SIZE" -lt 1000 ]; then
+            echo "Keystore je podezřele malý — secret KEYSTORE_BASE64 je poškozený."
+            exit 1
+          fi
+
+          STORE_PASS=$(clean "$KEYSTORE_PASSWORD")
+          ALIAS=$(clean "$KEY_ALIAS")
+          KEY_PASS=$(clean "$KEY_PASSWORD")
+
+          # Ověříme, že se keystore skutečně otevře a alias v něm je,
+          # ať build nespadne až o dvě minuty později na nejasné chybě.
+          keytool -list -keystore android/app/release.jks -storepass "$STORE_PASS" -alias "$ALIAS" >/dev/null
+          echo "keystore se otevřel, alias '$ALIAS' nalezen"
+
+          # Do dalších kroků posíláme očištěné hodnoty přes výstup s maskováním.
+          echo "::add-mask::$STORE_PASS"
+          echo "::add-mask::$KEY_PASS"
+          echo "store_pass=$STORE_PASS" >> "$GITHUB_OUTPUT"
+          echo "key_alias=$ALIAS"       >> "$GITHUB_OUTPUT"
+          echo "key_pass=$KEY_PASS"     >> "$GITHUB_OUTPUT"
 
       - name: Sestavit a podepsat
         working-directory: android
@@ -39,21 +64,21 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease \
-            -PsigningStorePassword="${{ secrets.KEYSTORE_PASSWORD }}" \
-            -PsigningKeyAlias="${{ secrets.KEY_ALIAS }}" \
-            -PsigningKeyPassword="${{ secrets.KEY_PASSWORD }}"
+            -PsigningStorePassword="${{ steps.keystore.outputs.store_pass }}" \
+            -PsigningKeyAlias="${{ steps.keystore.outputs.key_alias }}" \
+            -PsigningKeyPassword="${{ steps.keystore.outputs.key_pass }}"
 
       - name: Zkontrolovat, že APK je opravdu podepsané
         run: |
-          set -e
+          set -euo pipefail
           shopt -s nullglob
           APKS=(android/app/build/outputs/apk/release/*.apk)
           if [ ${#APKS[@]} -eq 0 ]; then echo "Žádné APK nevzniklo"; exit 1; fi
           BT=$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)
           for apk in "${APKS[@]}"; do
-            echo "=== $apk ==="
+            echo "=== $(basename "$apk") ==="
             "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs "$apk" \
-              | grep -E 'Signer #1 certificate (DN|SHA-256)'
+              | grep -E 'certificate (DN|SHA-256)'
           done
 
       - uses: actions/upload-artifact@v4
