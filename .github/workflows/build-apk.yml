@@ -20,7 +20,17 @@ jobs:
           java-version: "17"
 
       - name: Rozbalit podpisový klíč ze secrets
-        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/app/release.jks
+        # `tr -d` je tu schválně: secret se nahrával z Windows PowerShellu,
+        # takže v base64 mohou být CR a zalomení řádků — base64 -d na nich
+        # spadne s "invalid input".
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\r\n \t' | base64 -d > android/app/release.jks
+          SIZE=$(stat -c%s android/app/release.jks)
+          echo "keystore: $SIZE B"
+          if [ "$SIZE" -lt 1000 ]; then echo "Keystore je podezřele malý — secret je nejspíš poškozený."; exit 1; fi
+          keytool -list -keystore android/app/release.jks \
+            -storepass "${{ secrets.KEYSTORE_PASSWORD }}" >/dev/null \
+            && echo "keystore se otevřel, heslo souhlasí"
 
       - name: Sestavit a podepsat
         working-directory: android
