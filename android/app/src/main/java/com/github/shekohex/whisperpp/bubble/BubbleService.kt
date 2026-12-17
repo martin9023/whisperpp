@@ -20,6 +20,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
@@ -44,12 +45,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * Plovoucí bublina na diktování (jako Wispr Flow), mimo klávesnici.
  *
  * Ťuk = začni nahrávat, další ťuk = pošli na nastavený STT provider a vlož text do pole,
- * které má zrovna fokus. Podržení během nahrávání = zrušit. Bublinu jde přetáhnout.
+ * které má zrovna fokus. Podržení během nahrávání = zrušit. Bublinu jde přetáhnout
+ * nebo švihnutím hodit k okraji.
  * Bublina je vidět jen když je otevřená klávesnice (a vždy během nahrávání / zpracování).
  *
  * Běží jako služba Přístupnosti: jen ta smí kreslit nad ostatními appkami bez dalšího
@@ -170,6 +173,14 @@ class BubbleService : AccessibilityService() {
         var startY = 0
         var dragging = false
         var longPressed = false
+        var velocity: VelocityTracker? = null
+        // Rychlost se měří v souřadnicích displeje - okno bubliny se hýbe s prstem.
+        fun track(event: MotionEvent) {
+            val copy = MotionEvent.obtain(event)
+            copy.setLocation(event.rawX, event.rawY)
+            velocity?.addMovement(copy)
+            copy.recycle()
+        }
         val longPress = Runnable {
             if (!dragging) {
                 longPressed = true
@@ -188,10 +199,14 @@ class BubbleService : AccessibilityService() {
                     startY = params.y
                     dragging = false
                     longPressed = false
+                    velocity?.recycle()
+                    velocity = VelocityTracker.obtain()
+                    track(event)
                     view.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    track(event)
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
                     if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
@@ -208,8 +223,16 @@ class BubbleService : AccessibilityService() {
                 }
                 MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longPress)
+                    track(event)
+                    val tracker = velocity
+                    tracker?.computeCurrentVelocity(1000)
+                    val vx = tracker?.xVelocity ?: 0f
+                    val vy = tracker?.yVelocity ?: 0f
+                    tracker?.recycle()
+                    velocity = null
                     if (dragging) {
-                        snapToEdge(animate = true)
+                        val minFling = dp(FLING_MIN_DP_S).toFloat()
+                        if (hypot(vx, vy) > minFling) fling(vx, vy) else snapToEdge(animate = true)
                     } else if (!longPressed) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         onTap()
@@ -218,6 +241,9 @@ class BubbleService : AccessibilityService() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     view.removeCallbacks(longPress)
+                    velocity?.recycle()
+                    velocity = null
+                    if (dragging) snapToEdge(animate = true)
                     true
                 }
                 else -> false
@@ -261,15 +287,37 @@ class BubbleService : AccessibilityService() {
         return Rect(left, top, right, bottom)
     }
 
+    /**
+     * Hod švihnutím: bublina doletí k boční hraně ve směru švihu (u svislého švihu
+     * k bližší) a ve výšce, kam by setrvačností dojela - vždy celá na displeji.
+     */
+    private fun fling(vx: Float, vy: Float) {
+        val b = allowedArea()
+        val gap = dp(EDGE_GAP_DP)
+        val leftX = b.left + gap
+        val rightX = (b.right - gap).coerceAtLeast(leftX)
+        val toLeft = if (abs(vx) >= dp(FLING_MIN_DP_S) / 2) {
+            vx < 0
+        } else {
+            params.x + params.width / 2 < (b.left + b.right + params.width) / 2
+        }
+        val targetY = (params.y + vy * FLING_PROJECT_S).toInt().coerceIn(b.top, b.bottom)
+        moveTo(if (toLeft) leftX else rightX, targetY, animate = true, durationMs = FLING_MS)
+    }
+
     /** Přichytí bublinu k bližší boční hraně - nikdy ne za ni - a uloží pozici. */
     private fun snapToEdge(animate: Boolean) {
-        val view = bubble ?: return
         val b = allowedArea()
         val gap = dp(EDGE_GAP_DP)
         val leftX = b.left + gap
         val rightX = (b.right - gap).coerceAtLeast(leftX)
         val targetX = if (params.x + params.width / 2 < (b.left + b.right + params.width) / 2) leftX else rightX
         val targetY = params.y.coerceIn(b.top, b.bottom)
+        moveTo(targetX, targetY, animate, SNAP_MS)
+    }
+
+    private fun moveTo(targetX: Int, targetY: Int, animate: Boolean, durationMs: Long) {
+        val view = bubble ?: return
         val save = {
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
@@ -285,8 +333,8 @@ class BubbleService : AccessibilityService() {
         val fromX = params.x
         val fromY = params.y
         snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = SNAP_MS
-            interpolator = DecelerateInterpolator()
+            duration = durationMs
+            interpolator = DecelerateInterpolator(1.5f)
             addUpdateListener {
                 val f = it.animatedValue as Float
                 params.x = (fromX + (targetX - fromX) * f).toInt()
@@ -566,6 +614,11 @@ class BubbleService : AccessibilityService() {
         const val ERROR_MS = 1_500L
         const val EDGE_GAP_DP = 4
         const val SNAP_MS = 220L
+        /** Od jaké rychlosti prstu (dp/s) se puštění bere jako hod. */
+        const val FLING_MIN_DP_S = 900
+        /** Jak daleko svisle bublina setrvačností doletí (s rychlosti). */
+        const val FLING_PROJECT_S = 0.25f
+        const val FLING_MS = 380L
         const val INSERT_ATTEMPTS = 4
         const val INSERT_RETRY_MS = 150L
     }
