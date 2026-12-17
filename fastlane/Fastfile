@@ -123,7 +123,8 @@ platform :android do
   lane :nightly do
     sha = sh("git rev-parse --short HEAD").strip
     version_name = "nightly-#{sha}"
-    version_code = ENV["GITHUB_RUN_NUMBER"] || "1"
+    # +1000: musí být vyšší než verze nainstalované dřív ručně (adb), jinak Android odmítne aktualizaci.
+    version_code = ((ENV["GITHUB_RUN_NUMBER"] || "1").to_i + 1000).to_s
 
     begin
       previous_tag = sh("git describe --tags --abbrev=0 HEAD^").strip

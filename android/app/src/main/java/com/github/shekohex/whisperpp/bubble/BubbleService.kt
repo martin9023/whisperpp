@@ -1,6 +1,12 @@
 package com.github.shekohex.whisperpp.bubble
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ValueAnimator
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.view.KeyEvent
+import android.view.WindowInsets
+import android.view.animation.DecelerateInterpolator
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -65,6 +71,9 @@ class BubbleService : AccessibilityService() {
     private var lastPackage: String? = null
     private var keyboardVisible = false
     private var workJob: Job? = null
+    /** Poslední pole, do kterého šlo psát (záloha, když findFocus po přepisu nic nenajde). */
+    private var lastEditable: AccessibilityNodeInfo? = null
+    private var snapAnimator: ValueAnimator? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -82,7 +91,34 @@ class BubbleService : AccessibilityService() {
                 lastPackage = pkg
             }
         }
+        rememberEditable(event)
         refreshKeyboardVisibility()
+    }
+
+    private fun rememberEditable(event: AccessibilityEvent?) {
+        val type = event?.eventType ?: return
+        if (type != AccessibilityEvent.TYPE_VIEW_FOCUSED &&
+            type != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED &&
+            type != AccessibilityEvent.TYPE_VIEW_CLICKED &&
+            type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        ) return
+        if (event.packageName?.toString() == packageName) return
+        val source = runCatching { event.source }.getOrNull() ?: return
+        if (source.isEditable) lastEditable = source
+    }
+
+    /** Postranní tlačítko myši (vpřed) = stejné jako ťuk na bublinu. */
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null || event.keyCode != KeyEvent.KEYCODE_FORWARD) return false
+        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) onTap()
+        return true
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Po otočení displeje vrátit bublinu do viditelné plochy.
+        val view = bubble ?: return
+        view.post { snapToEdge(animate = false) }
     }
 
     override fun onInterrupt() = Unit
@@ -91,6 +127,7 @@ class BubbleService : AccessibilityService() {
         recorder?.cancel()
         recorder?.release()
         stopRecordingForeground()
+        snapAnimator?.cancel()
         bubble?.let { runCatching { windowManager.removeView(it) } }
         bubble = null
         scope.cancel()
@@ -144,6 +181,7 @@ class BubbleService : AccessibilityService() {
         frame.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = params.x
@@ -161,8 +199,9 @@ class BubbleService : AccessibilityService() {
                         view.removeCallbacks(longPress)
                     }
                     if (dragging) {
-                        params.x = startX + dx.toInt()
-                        params.y = startY + dy.toInt()
+                        val b = allowedArea()
+                        params.x = (startX + dx.toInt()).coerceIn(b.left, b.right)
+                        params.y = (startY + dy.toInt()).coerceIn(b.top, b.bottom)
                         runCatching { windowManager.updateViewLayout(view, params) }
                     }
                     true
@@ -170,7 +209,7 @@ class BubbleService : AccessibilityService() {
                 MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longPress)
                     if (dragging) {
-                        prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
+                        snapToEdge(animate = true)
                     } else if (!longPressed) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         onTap()
@@ -188,6 +227,77 @@ class BubbleService : AccessibilityService() {
         frame.visibility = View.GONE
         runCatching { windowManager.addView(frame, params) }
             .onFailure { Log.e(TAG, "Bublinu se nepodařilo zobrazit", it) }
+        // Uložená pozice mohla zůstat za hranou displeje (starší verze to dovolila).
+        frame.post { snapToEdge(animate = false) }
+    }
+
+    /**
+     * Kam smí levý horní roh okna bubliny. Kruh musí být celý vidět (mimo výřez
+     * a systémové lišty); průhledný okraj pro pulzování smí přesahovat.
+     */
+    private fun allowedArea(): Rect {
+        val margin = dp(PULSE_DP)
+        val size = params.width
+        val width: Int
+        val height: Int
+        val insets = Rect()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            width = metrics.bounds.width()
+            height = metrics.bounds.height()
+            val i = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            insets.set(i.left, i.top, i.right, i.bottom)
+        } else {
+            val dm = resources.displayMetrics
+            width = dm.widthPixels
+            height = dm.heightPixels
+        }
+        val left = insets.left - margin
+        val top = insets.top - margin
+        val right = (width - insets.right - size + margin).coerceAtLeast(left)
+        val bottom = (height - insets.bottom - size + margin).coerceAtLeast(top)
+        return Rect(left, top, right, bottom)
+    }
+
+    /** Přichytí bublinu k bližší boční hraně - nikdy ne za ni - a uloží pozici. */
+    private fun snapToEdge(animate: Boolean) {
+        val view = bubble ?: return
+        val b = allowedArea()
+        val gap = dp(EDGE_GAP_DP)
+        val leftX = b.left + gap
+        val rightX = (b.right - gap).coerceAtLeast(leftX)
+        val targetX = if (params.x + params.width / 2 < (b.left + b.right + params.width) / 2) leftX else rightX
+        val targetY = params.y.coerceIn(b.top, b.bottom)
+        val save = {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
+        }
+        snapAnimator?.cancel()
+        if (!animate || view.windowToken == null) {
+            params.x = targetX
+            params.y = targetY
+            runCatching { windowManager.updateViewLayout(view, params) }
+            save()
+            return
+        }
+        val fromX = params.x
+        val fromY = params.y
+        snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = SNAP_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                params.x = (fromX + (targetX - fromX) * f).toInt()
+                params.y = (fromY + (targetY - fromY) * f).toInt()
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) = save()
+            })
+            start()
+        }
     }
 
     private fun applyLook() {
@@ -351,23 +461,57 @@ class BubbleService : AccessibilityService() {
 
     // ---------------------------------------------------------------- vložení textu
 
-    /** Vrací true, když text skončil v poli (ne jen ve schránce). */
-    private fun insert(text: String): Boolean {
+    /**
+     * Vrací true, když text skončil v poli (ne jen ve schránce).
+     *
+     * Pole hledáme několika cestami (fokus v aktivním okně, fokus ve všech oknech,
+     * naposledy použité pole z událostí) a pár pokusů opakujeme s krátkou pauzou -
+     * po ťuknutí na bublinu nebo když mezitím zmizí klávesnice se fokus chvíli hledá.
+     */
+    private suspend fun insert(text: String): Boolean {
         val clipboard = getSystemService(ClipboardManager::class.java)
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (node == null || !node.isEditable) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", text))
-            toast("Není vybrané pole - text je ve schránce")
-            return false
+        repeat(INSERT_ATTEMPTS) { attempt ->
+            for (node in candidateFields()) {
+                if (insertInto(node, text, clipboard)) {
+                    Log.i(TAG, "Vloženo do pole (pokus ${attempt + 1})")
+                    return true
+                }
+            }
+            delay(INSERT_RETRY_MS)
         }
+        clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", text))
+        toast("Pole jsem nenašel - text je ve schránce")
+        return false
+    }
 
+    private fun candidateFields(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        fun add(node: AccessibilityNodeInfo?) {
+            if (node != null && node.isEditable && node.packageName?.toString() != packageName) {
+                result += node
+            }
+        }
+        add(runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull())
+        runCatching {
+            windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.isFocused || it.isActive }
+                .forEach { w -> add(w.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)) }
+        }
+        lastEditable?.let { node -> if (runCatching { node.refresh() }.getOrDefault(false)) add(node) }
+        return result
+    }
+
+    private fun insertInto(node: AccessibilityNodeInfo, text: String, clipboard: ClipboardManager): Boolean {
         val existing = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
         val cursor = node.textSelectionStart.takeIf { it in 0..existing.length } ?: existing.length
         val needsSpace = cursor > 0 && !existing[cursor - 1].isWhitespace()
         val piece = if (needsSpace) " $text" else text
 
+        if (!node.isFocused) runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
         clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", piece))
-        if (node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+        if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_PASTE) }.getOrDefault(false)) {
+            return true
+        }
 
         // Některá pole vložení ze schránky neumí - přepíšeme jejich obsah s textem na pozici kurzoru.
         val end = node.textSelectionEnd.takeIf { it in cursor..existing.length } ?: cursor
@@ -375,10 +519,16 @@ class BubbleService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
         }
-        if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            toast("Do pole nejde psát - text je ve schránce")
+        if (!runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)) {
             return false
         }
+        // Kurzor za vložený text.
+        val caret = cursor + piece.length
+        val sel = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret)
+        }
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel) }
         return true
     }
 
@@ -414,5 +564,9 @@ class BubbleService : AccessibilityService() {
         const val PULSE_DP = 10
         const val DONE_MS = 700L
         const val ERROR_MS = 1_500L
+        const val EDGE_GAP_DP = 4
+        const val SNAP_MS = 220L
+        const val INSERT_ATTEMPTS = 4
+        const val INSERT_RETRY_MS = 150L
     }
 }
