@@ -91,6 +91,8 @@ class AudioRecorder(
         @Volatile var stopRequested = false
         @Volatile var paused = false
         @Volatile var discard = false
+        /** Soubor dokončil stop po timeoutu; zaseknuté zachytávání už na něj nesmí sahat. */
+        @Volatile var salvaged = false
         @Volatile var failure: RecorderException? = null
         var captureJob: Job? = null
         var forwardJob: Job? = null
@@ -191,6 +193,12 @@ class AudioRecorder(
             current.forwardJob?.cancel()
             runCatching { current.record.release() }
             abandonCaptureThread()
+            // Co se do té doby nahrálo, je v souboru - dokončíme ho místo zahození.
+            salvage(current, durationMs)?.let { stopped ->
+                Log.w(TAG, "Recorder did not stop within ${STOP_TIMEOUT_MS} ms; using the audio captured so far")
+                _events.tryEmit(stopped)
+                return Result.success(stopped)
+            }
             return fail(RecorderException(ErrorKind.STOP_TIMEOUT, "Recorder did not stop within ${STOP_TIMEOUT_MS} ms"))
         }
         current.failure?.let { return Result.failure(it) }
@@ -350,13 +358,18 @@ class AudioRecorder(
                     target.record.startRecording()
                     recordStopped = false
                 }
-                val read = target.record.read(buffer, 0, buffer.size)
+                // Neblokující čtení: blokující read() se na některých telefonech (Samsung) po
+                // AudioRecord.stop() neodblokuje a stop pak skončí timeoutem bez nahrávky.
+                val read = target.record.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                 if (read < 0) {
                     // A read unblocked by the stop path may report an error; that is a normal stop.
                     if (target.stopRequested) break
                     throw RecorderException(ErrorKind.CAPTURE_FAILED, "AudioRecord.read failed ($read)")
                 }
-                if (read == 0) continue
+                if (read == 0) {
+                    delay(READ_IDLE_MS)
+                    continue
+                }
                 target.output.write(buffer, 0, read)
                 meter.process(buffer, read)
                 target.sink?.offer(buffer.copyOf(read))
@@ -373,14 +386,36 @@ class AudioRecorder(
             val headerError = finish(target)
             if (target.failure == null) target.failure = headerError
         }
+        if (target.salvaged) return
         target.failure?.let { error ->
             Log.e(TAG, "Recording failed: ${error.kind}", error)
             _events.tryEmit(Event.Error(error.kind, error.message.orEmpty()))
         }
     }
 
+    /** Dokončí soubor zaseknuté nahrávky (hlavička WAV). Null, když v něm nic není nebo to nejde. */
+    private fun salvage(target: Session, durationMs: Long): Event.Stopped? {
+        if (target.discard) return null
+        target.salvaged = true
+        runCatching { target.output.close() }
+        target.sink?.close()
+        val fileLength = target.file.length()
+        if (fileLength <= WAV_HEADER_SIZE) return null
+        return runCatching {
+            RandomAccessFile(target.file, "rw").use { raf ->
+                raf.seek(0)
+                raf.write(RiffWaveHelper.headerBytes(fileLength.toInt(), sampleRate = target.sampleRate))
+            }
+            Event.Stopped(target.file, durationMs, target.sink?.droppedChunks ?: 0)
+        }.onFailure { Log.w(TAG, "Salvaging the recording failed", it) }.getOrNull()
+    }
+
     /** Releases the recorder and finalizes (or deletes) the file. Returns an error if the WAV header could not be written. */
     private fun finish(target: Session): RecorderException? {
+        if (target.salvaged) {
+            runCatching { target.record.release() }
+            return null
+        }
         closeQuietly(target, deleteFile = target.discard)
         if (target.discard) return null
         return try {
@@ -418,6 +453,7 @@ class AudioRecorder(
         private const val BYTES_PER_SAMPLE = 2
         private const val CHUNK_MS = 20
         private const val PAUSE_POLL_MS = 20L
+        private const val READ_IDLE_MS = 5L
         private const val WAV_HEADER_SIZE = 44
 
         private fun newCaptureExecutor(): ExecutorService = Executors.newSingleThreadExecutor { runnable ->
