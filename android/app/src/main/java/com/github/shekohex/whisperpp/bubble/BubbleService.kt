@@ -1,0 +1,418 @@
+package com.github.shekohex.whisperpp.bubble
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.github.shekohex.whisperpp.app.appContainer
+import com.github.shekohex.whisperpp.core.audio.AmplitudeMeter
+import com.github.shekohex.whisperpp.core.audio.AudioRecorder
+import com.github.shekohex.whisperpp.data.RuntimeConfigLoader
+import com.github.shekohex.whisperpp.ime.SttRequestFactory
+import com.github.shekohex.whisperpp.ime.SttTranscriber
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.io.File
+import kotlin.math.abs
+
+/**
+ * Plovoucí bublina na diktování (jako Wispr Flow), mimo klávesnici.
+ *
+ * Ťuk = začni nahrávat, další ťuk = pošli na nastavený STT provider a vlož text do pole,
+ * které má zrovna fokus. Podržení během nahrávání = zrušit. Bublinu jde přetáhnout.
+ * Bublina je vidět jen když je otevřená klávesnice (a vždy během nahrávání / zpracování).
+ *
+ * Běží jako služba Přístupnosti: jen ta smí kreslit nad ostatními appkami bez dalšího
+ * oprávnění a vložit text do cizího pole. Okno bubliny je NOT_FOCUSABLE, takže pole fokus neztratí.
+ */
+class BubbleService : AccessibilityService() {
+
+    private enum class State { IDLE, RECORDING, PROCESSING }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var windowManager: WindowManager
+    private var bubble: BubbleView? = null
+    private var flashJob: Job? = null
+    private var levelJob: Job? = null
+    private var flashing = false
+    private lateinit var params: WindowManager.LayoutParams
+    private var recorder: AudioRecorder? = null
+    private var state = State.IDLE
+    private var lastPackage: String? = null
+    private var keyboardVisible = false
+    private var workJob: Job? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        windowManager = getSystemService(WindowManager::class.java)
+        showBubble()
+        refreshKeyboardVisibility()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (pkg != null && pkg != packageName && pkg != SYSTEM_UI) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+            ) {
+                lastPackage = pkg
+            }
+        }
+        refreshKeyboardVisibility()
+    }
+
+    override fun onInterrupt() = Unit
+
+    override fun onDestroy() {
+        recorder?.cancel()
+        recorder?.release()
+        stopRecordingForeground()
+        bubble?.let { runCatching { windowManager.removeView(it) } }
+        bubble = null
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- bublina
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showBubble() {
+        val margin = dp(PULSE_DP)
+        val size = dp(BUBBLE_DP) + 2 * margin
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val metrics = resources.displayMetrics
+
+        val frame = BubbleView(this, dp(BUBBLE_DP), margin).apply {
+            contentDescription = "Whisper++ diktování"
+        }
+        bubble = frame
+        applyLook()
+
+        params = WindowManager.LayoutParams(
+            size,
+            size,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = prefs.getInt(KEY_X, metrics.widthPixels - size - dp(8))
+            y = prefs.getInt(KEY_Y, (metrics.heightPixels * 0.45f).toInt())
+        }
+
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        var longPressed = false
+        val longPress = Runnable {
+            if (!dragging) {
+                longPressed = true
+                frame.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onLongPress()
+            }
+        }
+
+        frame.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    dragging = false
+                    longPressed = false
+                    view.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
+                        dragging = true
+                        view.removeCallbacks(longPress)
+                    }
+                    if (dragging) {
+                        params.x = startX + dx.toInt()
+                        params.y = startY + dy.toInt()
+                        runCatching { windowManager.updateViewLayout(view, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    view.removeCallbacks(longPress)
+                    if (dragging) {
+                        prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
+                    } else if (!longPressed) {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        onTap()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    view.removeCallbacks(longPress)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        frame.visibility = View.GONE
+        runCatching { windowManager.addView(frame, params) }
+            .onFailure { Log.e(TAG, "Bublinu se nepodařilo zobrazit", it) }
+    }
+
+    private fun applyLook() {
+        val view = bubble ?: return
+        if (flashing && state == State.IDLE) return
+        view.look = when (state) {
+            State.IDLE -> BubbleView.Look.IDLE
+            State.RECORDING -> BubbleView.Look.RECORDING
+            State.PROCESSING -> BubbleView.Look.PROCESSING
+        }
+    }
+
+    /** Krátce ukáže výsledek (fajfka / vykřičník) a vrátí bublinu do klidu. */
+    private fun flash(look: BubbleView.Look, durationMs: Long) {
+        flashJob?.cancel()
+        flashing = true
+        bubble?.look = look
+        updateVisibility()
+        flashJob = scope.launch {
+            delay(durationMs)
+            flashing = false
+            applyLook()
+            updateVisibility()
+        }
+    }
+
+    private fun stopFlash() {
+        flashJob?.cancel()
+        flashing = false
+    }
+
+    private fun refreshKeyboardVisibility() {
+        keyboardVisible = runCatching {
+            windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        }.getOrDefault(keyboardVisible)
+        updateVisibility()
+    }
+
+    private fun updateVisibility() {
+        val view = bubble ?: return
+        val visible = keyboardVisible || state != State.IDLE || flashing
+        val target = if (visible) View.VISIBLE else View.GONE
+        if (view.visibility != target) view.visibility = target
+    }
+
+    private fun setState(newState: State) {
+        state = newState
+        if (newState != State.IDLE) stopFlash()
+        if (newState == State.RECORDING) watchLevel() else stopLevel()
+        applyLook()
+        updateVisibility()
+    }
+
+    private fun watchLevel() {
+        levelJob?.cancel()
+        val rec = recorder ?: return
+        levelJob = scope.launch { rec.level.collect { bubble?.level = it } }
+    }
+
+    private fun stopLevel() {
+        levelJob?.cancel()
+        levelJob = null
+        bubble?.level = 0f
+    }
+
+    // ---------------------------------------------------------------- ovládání
+
+    private fun onTap() {
+        when (state) {
+            State.IDLE -> startRecording()
+            State.RECORDING -> stopAndTranscribe()
+            State.PROCESSING -> toast("Ještě zpracovávám předchozí diktát…")
+        }
+    }
+
+    private fun onLongPress() {
+        if (state == State.RECORDING) {
+            recorder?.cancel()
+            stopRecordingForeground()
+            setState(State.IDLE)
+            toast("Nahrávání zrušeno")
+        }
+    }
+
+    private fun startRecording() {
+        if (!AudioRecorder.hasPermission(this)) {
+            toast("Whisper++ nemá povolený mikrofon - otevři appku a povol ho.")
+            return
+        }
+        startRecordingForeground()
+        val rec = recorder ?: AudioRecorder(this, scope, AmplitudeMeter()).also { recorder = it }
+        val file = File(cacheDir, "bubble-${System.currentTimeMillis()}.wav")
+        setState(State.RECORDING)
+        scope.launch {
+            rec.start(file).onFailure {
+                Log.e(TAG, "Nahrávání nešlo spustit", it)
+                stopRecordingForeground()
+                setState(State.IDLE)
+                flash(BubbleView.Look.ERROR, ERROR_MS)
+                toast("Nahrávání nešlo spustit: ${it.message}")
+            }
+        }
+    }
+
+    private fun stopAndTranscribe() {
+        val rec = recorder ?: return
+        val targetPackage = lastPackage
+        setState(State.PROCESSING)
+        workJob = scope.launch {
+            val stopped = rec.stopDetailed()
+            stopRecordingForeground()
+            val file = stopped.getOrElse {
+                setState(State.IDLE)
+                flash(BubbleView.Look.ERROR, ERROR_MS)
+                toast("Nahrávání selhalo: ${it.message}")
+                return@launch
+            }.file
+            var result = BubbleView.Look.ERROR
+            try {
+                val text = transcribe(file, targetPackage)
+                if (text.isBlank()) {
+                    toast("Nic jsem neslyšel")
+                } else if (insert(text)) {
+                    result = BubbleView.Look.DONE
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Přepis selhal", e)
+                toast("Přepis selhal: ${e.message}")
+            } finally {
+                file.delete()
+                setState(State.IDLE)
+                flash(result, if (result == BubbleView.Look.DONE) DONE_MS else ERROR_MS)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- přepis
+
+    private suspend fun transcribe(file: File, targetPackage: String?): String {
+        val c = appContainer
+        c.awaitMigrations(MIGRATIONS_WAIT_MS)
+        val config = RuntimeConfigLoader(
+            dataStore = c.settingsDataStore,
+            repository = c.settingsRepository,
+            hasCredential = { !c.secretsStore.getProviderApiKey(it).isNullOrBlank() },
+        )
+        val snapshot = config.load(targetPackage)
+        val providerId = snapshot.effective.sttProviderId
+        val modelId = snapshot.effective.sttModelId
+        val provider = snapshot.provider(providerId)
+            ?: error("není vybraný poskytovatel přepisu (nastav ho v appce)")
+        val stt = SttTranscriber(this, c.providerFactory)
+        val requests = SttRequestFactory(
+            scriptConversion = stt::scriptConversion,
+            audioMediaType = SttTranscriber.MEDIA_TYPE_WAV,
+            vocabulary = { c.dictionaryRepository.vocabulary.first() },
+        )
+        val request = requests.create(snapshot.prefs, provider, modelId, snapshot.mode.languageCode)
+        return stt.transcribe(file, request).getOrThrow().trim()
+    }
+
+    // ---------------------------------------------------------------- vložení textu
+
+    /** Vrací true, když text skončil v poli (ne jen ve schránce). */
+    private fun insert(text: String): Boolean {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (node == null || !node.isEditable) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", text))
+            toast("Není vybrané pole - text je ve schránce")
+            return false
+        }
+
+        val existing = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+        val cursor = node.textSelectionStart.takeIf { it in 0..existing.length } ?: existing.length
+        val needsSpace = cursor > 0 && !existing[cursor - 1].isWhitespace()
+        val piece = if (needsSpace) " $text" else text
+
+        clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", piece))
+        if (node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+
+        // Některá pole vložení ze schránky neumí - přepíšeme jejich obsah s textem na pozici kurzoru.
+        val end = node.textSelectionEnd.takeIf { it in cursor..existing.length } ?: cursor
+        val combined = existing.substring(0, cursor) + piece + existing.substring(end)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+        }
+        if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            toast("Do pole nejde psát - text je ve schránce")
+            return false
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------- foreground služba pro mikrofon
+
+    private fun startRecordingForeground() {
+        runCatching {
+            ContextCompat.startForegroundService(this, Intent(this, BubbleRecordingService::class.java))
+        }.onFailure { Log.w(TAG, "Foreground služba pro mikrofon nešla spustit", it) }
+    }
+
+    private fun stopRecordingForeground() {
+        runCatching { stopService(Intent(this, BubbleRecordingService::class.java)) }
+    }
+
+    // ---------------------------------------------------------------- pomocné
+
+    private fun toast(message: String) {
+        scope.launch { Toast.makeText(this@BubbleService, message, Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private companion object {
+        const val TAG = "WhisperBubble"
+        const val PREFS = "bubble"
+        const val KEY_X = "x"
+        const val KEY_Y = "y"
+        const val BUBBLE_DP = 56
+        const val MIGRATIONS_WAIT_MS = 3_000L
+        const val SYSTEM_UI = "com.android.systemui"
+        const val PULSE_DP = 10
+        const val DONE_MS = 700L
+        const val ERROR_MS = 1_500L
+    }
+}

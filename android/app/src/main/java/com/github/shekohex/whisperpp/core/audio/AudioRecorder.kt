@@ -182,6 +182,7 @@ class AudioRecorder(
         val finished = withTimeoutOrNull(STOP_TIMEOUT_MS) {
             current.captureJob?.join()
             current.forwardJob?.join()
+            true // bez forwardJob by blok vrátil null a vypadalo to jako timeout
         }
         val durationMs = current.clock.stop()
 

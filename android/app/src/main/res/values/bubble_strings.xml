@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bubble_accessibility_label" translatable="false">Whisper++ bublina</string>
+    <string name="bubble_accessibility_description" translatable="false">Plovoucí tlačítko na diktování nad ostatními aplikacemi. Ťuk = nahrávat, další ťuk = přepsat a vložit text do vybraného pole. Služba čte jen to, které pole má fokus a zda je otevřená klávesnice; vkládá do něj přepsaný text.</string>
+</resources>
