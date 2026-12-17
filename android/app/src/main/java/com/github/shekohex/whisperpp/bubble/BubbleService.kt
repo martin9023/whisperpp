@@ -1,6 +1,8 @@
 package com.github.shekohex.whisperpp.bubble
 
 import android.accessibilityservice.AccessibilityService
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.animation.ValueAnimator
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -28,7 +30,9 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.github.shekohex.whisperpp.R
 import com.github.shekohex.whisperpp.app.appContainer
 import com.github.shekohex.whisperpp.core.audio.AmplitudeMeter
 import com.github.shekohex.whisperpp.core.audio.AudioRecorder
@@ -445,7 +449,7 @@ class BubbleService : AccessibilityService() {
                 stopRecordingForeground()
                 setState(State.IDLE)
                 flash(BubbleView.Look.ERROR, ERROR_MS)
-                toast("Nahrávání nešlo spustit: ${it.message}")
+                report("Nahrávání nešlo spustit: ${it.message}")
             }
         }
     }
@@ -460,20 +464,20 @@ class BubbleService : AccessibilityService() {
             val file = stopped.getOrElse {
                 setState(State.IDLE)
                 flash(BubbleView.Look.ERROR, ERROR_MS)
-                toast("Nahrávání selhalo: ${it.message}")
+                report("Nahrávání selhalo: ${it.message}")
                 return@launch
             }.file
             var result = BubbleView.Look.ERROR
             try {
                 val text = transcribe(file, targetPackage)
                 if (text.isBlank()) {
-                    toast("Nic jsem neslyšel")
+                    report("Nic jsem neslyšel")
                 } else if (insert(text)) {
                     result = BubbleView.Look.DONE
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Přepis selhal", e)
-                toast("Přepis selhal: ${e.message}")
+                report("Přepis selhal: ${e.message}")
             } finally {
                 file.delete()
                 setState(State.IDLE)
@@ -528,7 +532,7 @@ class BubbleService : AccessibilityService() {
             delay(INSERT_RETRY_MS)
         }
         clipboard.setPrimaryClip(ClipData.newPlainText("Whisper++", text))
-        toast("Pole jsem nenašel - text je ve schránce")
+        report("Pole jsem nenašel - text je ve schránce")
         return false
     }
 
@@ -598,6 +602,32 @@ class BubbleService : AccessibilityService() {
         scope.launch { Toast.makeText(this@BubbleService, message, Toast.LENGTH_SHORT).show() }
     }
 
+    /**
+     * Chyba bubliny: hláška + oznámení s důvodem. Samsung hlášky ze služby Přístupnosti
+     * často neukáže, oznámení zůstane vidět (zmizí samo po minutě).
+     */
+    private fun report(message: String) {
+        toast(message)
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(
+                    NotificationChannel(ERROR_CHANNEL_ID, "Chyby bubliny", NotificationManager.IMPORTANCE_DEFAULT)
+                )
+            }
+            val notification = NotificationCompat.Builder(this, ERROR_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_mic)
+                .setContentTitle("Whisper++ bublina")
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setTimeoutAfter(ERROR_NOTIFICATION_MS)
+                .build()
+            manager.notify(ERROR_NOTIFICATION_ID, notification)
+        }.onFailure { Log.w(TAG, "Oznámení o chybě nešlo zobrazit", it) }
+    }
+
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
@@ -614,6 +644,9 @@ class BubbleService : AccessibilityService() {
         const val ERROR_MS = 1_500L
         const val EDGE_GAP_DP = 4
         const val SNAP_MS = 220L
+        const val ERROR_CHANNEL_ID = "bubble_errors"
+        const val ERROR_NOTIFICATION_ID = 4712
+        const val ERROR_NOTIFICATION_MS = 60_000L
         /** Od jaké rychlosti prstu (dp/s) se puštění bere jako hod. */
         const val FLING_MIN_DP_S = 900
         /** Jak daleko svisle bublina setrvačností doletí (s rychlosti). */
