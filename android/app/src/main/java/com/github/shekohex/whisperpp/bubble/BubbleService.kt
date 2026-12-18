@@ -125,7 +125,7 @@ class BubbleService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         // Po otočení displeje vrátit bublinu do viditelné plochy.
         val view = bubble ?: return
-        view.post { snapToEdge(animate = false) }
+        view.post { restorePosition() }
     }
 
     override fun onInterrupt() = Unit
@@ -147,7 +147,6 @@ class BubbleService : AccessibilityService() {
     private fun showBubble() {
         val margin = dp(PULSE_DP)
         val size = dp(BUBBLE_DP) + 2 * margin
-        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val metrics = resources.displayMetrics
 
         val frame = BubbleView(this, dp(BUBBLE_DP), margin).apply {
@@ -166,8 +165,8 @@ class BubbleService : AccessibilityService() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = prefs.getInt(KEY_X, metrics.widthPixels - size - dp(8))
-            y = prefs.getInt(KEY_Y, (metrics.heightPixels * 0.45f).toInt())
+            x = metrics.widthPixels - size - dp(8)
+            y = (metrics.heightPixels * DEFAULT_Y_FRACTION).toInt()
         }
 
         val slop = ViewConfiguration.get(this).scaledTouchSlop
@@ -236,7 +235,7 @@ class BubbleService : AccessibilityService() {
                     velocity = null
                     if (dragging) {
                         val minFling = dp(FLING_MIN_DP_S).toFloat()
-                        if (hypot(vx, vy) > minFling) fling(vx, vy) else snapToEdge(animate = true)
+                        if (hypot(vx, vy) > minFling) fling(vx, vy) else snapToEdge(animate = true, persist = true)
                     } else if (!longPressed) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         onTap()
@@ -247,7 +246,7 @@ class BubbleService : AccessibilityService() {
                     view.removeCallbacks(longPress)
                     velocity?.recycle()
                     velocity = null
-                    if (dragging) snapToEdge(animate = true)
+                    if (dragging) snapToEdge(animate = true, persist = true)
                     true
                 }
                 else -> false
@@ -257,8 +256,8 @@ class BubbleService : AccessibilityService() {
         frame.visibility = View.GONE
         runCatching { windowManager.addView(frame, params) }
             .onFailure { Log.e(TAG, "Bublinu se nepodařilo zobrazit", it) }
-        // Uložená pozice mohla zůstat za hranou displeje (starší verze to dovolila).
-        frame.post { snapToEdge(animate = false) }
+        // Pozice se načte z uložené (strana + výška) - až když je známá velikost displeje.
+        frame.post { restorePosition() }
     }
 
     /**
@@ -271,19 +270,38 @@ class BubbleService : AccessibilityService() {
         val width: Int
         val height: Int
         val insets = Rect()
+        var w = 0
+        var h = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = windowManager.currentWindowMetrics
-            width = metrics.bounds.width()
-            height = metrics.bounds.height()
-            val i = metrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            // Služba nemá vlastní okno - currentWindowMetrics občas vrátí prázdné
+            // rozměry (pak bublina skončila vlevo nahoře). Záloha: celý displej.
+            val candidates = listOf(
+                { windowManager.currentWindowMetrics },
+                { windowManager.maximumWindowMetrics },
             )
-            insets.set(i.left, i.top, i.right, i.bottom)
-        } else {
-            val dm = resources.displayMetrics
-            width = dm.widthPixels
-            height = dm.heightPixels
+            for (get in candidates) {
+                val m = runCatching { get() }.getOrNull() ?: continue
+                if (m.bounds.width() < 2 * size || m.bounds.height() < 2 * size) continue
+                w = m.bounds.width()
+                h = m.bounds.height()
+                runCatching {
+                    val i = m.windowInsets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                    )
+                    insets.set(i.left, i.top, i.right, i.bottom)
+                }
+                break
+            }
         }
+        if (w < 2 * size || h < 2 * size) {
+            val dm = resources.displayMetrics
+            w = dm.widthPixels
+            h = dm.heightPixels
+            insets.setEmpty()
+        }
+        if (insets.left + insets.right >= w - size || insets.top + insets.bottom >= h - size) insets.setEmpty()
+        width = w
+        height = h
         val left = insets.left - margin
         val top = insets.top - margin
         val right = (width - insets.right - size + margin).coerceAtLeast(left)
@@ -306,26 +324,51 @@ class BubbleService : AccessibilityService() {
             params.x + params.width / 2 < (b.left + b.right + params.width) / 2
         }
         val targetY = (params.y + vy * FLING_PROJECT_S).toInt().coerceIn(b.top, b.bottom)
-        moveTo(if (toLeft) leftX else rightX, targetY, animate = true, durationMs = FLING_MS)
+        moveTo(if (toLeft) leftX else rightX, targetY, animate = true, durationMs = FLING_MS, persist = true)
     }
 
-    /** Přichytí bublinu k bližší boční hraně - nikdy ne za ni - a uloží pozici. */
-    private fun snapToEdge(animate: Boolean) {
+    /** Přichytí bublinu k bližší boční hraně - nikdy ne za ni. */
+    private fun snapToEdge(animate: Boolean, persist: Boolean = false) {
         val b = allowedArea()
         val gap = dp(EDGE_GAP_DP)
         val leftX = b.left + gap
         val rightX = (b.right - gap).coerceAtLeast(leftX)
         val targetX = if (params.x + params.width / 2 < (b.left + b.right + params.width) / 2) leftX else rightX
         val targetY = params.y.coerceIn(b.top, b.bottom)
-        moveTo(targetX, targetY, animate, SNAP_MS)
+        moveTo(targetX, targetY, animate, SNAP_MS, persist)
     }
 
-    private fun moveTo(targetX: Int, targetY: Int, animate: Boolean, durationMs: Long) {
+    /**
+     * Vrátí bublinu tam, kde ji uživatel naposled nechal: uložená je strana
+     * (vlevo/vpravo) a výška jako podíl volné plochy, takže sedí i po otočení,
+     * restartu služby nebo aktualizaci. Nic neukládá.
+     */
+    private fun restorePosition() {
+        if (bubble == null || snapAnimator?.isRunning == true) return
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val b = allowedArea()
+        val gap = dp(EDGE_GAP_DP)
+        val leftX = b.left + gap
+        val rightX = (b.right - gap).coerceAtLeast(leftX)
+        val right = prefs.getBoolean(KEY_RIGHT, true)
+        val fraction = prefs.getFloat(KEY_Y_FRACTION, DEFAULT_Y_FRACTION).coerceIn(0f, 1f)
+        val y = b.top + ((b.bottom - b.top) * fraction).toInt()
+        moveTo(if (right) rightX else leftX, y, animate = false, durationMs = 0L, persist = false)
+    }
+
+    /** Uloží, kde bublina je (strana + výška) - jen po tažení / hodu uživatelem. */
+    private fun savePosition() {
+        val b = allowedArea()
+        val right = params.x + params.width / 2 >= (b.left + b.right + params.width) / 2
+        val range = b.bottom - b.top
+        val fraction = if (range > 0) ((params.y - b.top).toFloat() / range).coerceIn(0f, 1f) else DEFAULT_Y_FRACTION
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_RIGHT, right).putFloat(KEY_Y_FRACTION, fraction).apply()
+    }
+
+    private fun moveTo(targetX: Int, targetY: Int, animate: Boolean, durationMs: Long, persist: Boolean) {
         val view = bubble ?: return
-        val save = {
-            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
-        }
+        val save = { if (persist) savePosition() }
         snapAnimator?.cancel()
         if (!animate || view.windowToken == null) {
             params.x = targetX
@@ -392,7 +435,10 @@ class BubbleService : AccessibilityService() {
         val view = bubble ?: return
         val visible = keyboardVisible || state != State.IDLE || flashing
         val target = if (visible) View.VISIBLE else View.GONE
-        if (view.visibility != target) view.visibility = target
+        if (view.visibility != target) {
+            if (target == View.VISIBLE) restorePosition()
+            view.visibility = target
+        }
     }
 
     private fun setState(newState: State) {
@@ -634,8 +680,10 @@ class BubbleService : AccessibilityService() {
     private companion object {
         const val TAG = "WhisperBubble"
         const val PREFS = "bubble"
-        const val KEY_X = "x"
-        const val KEY_Y = "y"
+        /** Nové klíče - staré x/y se ignorují (mohla v nich zůstat pozice vlevo nahoře). */
+        const val KEY_RIGHT = "pos_right"
+        const val KEY_Y_FRACTION = "pos_y_fraction"
+        const val DEFAULT_Y_FRACTION = 0.45f
         const val BUBBLE_DP = 56
         const val MIGRATIONS_WAIT_MS = 3_000L
         const val SYSTEM_UI = "com.android.systemui"
