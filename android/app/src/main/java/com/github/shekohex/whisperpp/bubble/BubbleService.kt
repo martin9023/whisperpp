@@ -35,7 +35,6 @@ import androidx.core.content.ContextCompat
 import com.github.shekohex.whisperpp.R
 import com.github.shekohex.whisperpp.core.audio.AmplitudeMeter
 import com.github.shekohex.whisperpp.core.audio.AudioRecorder
-import com.github.shekohex.whisperpp.notes.NoteKeyHandler
 import com.github.shekohex.whisperpp.notes.NoteRecorder
 import com.github.shekohex.whisperpp.notes.transcribeWithSettings
 import kotlinx.coroutines.CoroutineScope
@@ -79,7 +78,6 @@ class BubbleService : AccessibilityService() {
     /** Poslední pole, do kterého šlo psát (záloha, když findFocus po přepisu nic nenajde). */
     private var lastEditable: AccessibilityNodeInfo? = null
     private var snapAnimator: ValueAnimator? = null
-    private val noteKey by lazy { NoteKeyHandler(this) { rootInActiveWindow?.packageName?.toString() } }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -113,17 +111,11 @@ class BubbleService : AccessibilityService() {
         if (source.isEditable) lastEditable = source
     }
 
-    /**
-     * Postranní tlačítko myši (vpřed) = stejné jako ťuk na bublinu.
-     * Podržená hlasitost dolů = hlasová poznámka, puštění ji uloží a odešle.
-     */
-    override fun onKeyEvent(event: KeyEvent?): Boolean = when (event?.keyCode) {
-        KeyEvent.KEYCODE_FORWARD -> {
-            if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) onTap()
-            true
-        }
-        KeyEvent.KEYCODE_VOLUME_DOWN -> noteKey.onKey(event)
-        else -> false
+    /** Postranní tlačítko myši (vpřed) = stejné jako ťuk na bublinu. */
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null || event.keyCode != KeyEvent.KEYCODE_FORWARD) return false
+        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) onTap()
+        return true
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -137,7 +129,6 @@ class BubbleService : AccessibilityService() {
 
     override fun onDestroy() {
         isRecording = false
-        noteKey.release()
         recorder?.cancel()
         recorder?.release()
         stopRecordingForeground()
