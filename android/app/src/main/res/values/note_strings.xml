@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="note_app_label" translatable="false">Hlasová poznámka</string>
+    <string name="note_starting" translatable="false">Zapínám mikrofon…</string>
+    <string name="note_recording" translatable="false">Mluv  %1$d:%2$02d</string>
+    <string name="note_hint" translatable="false">Ťukni kamkoli nebo zhasni displej a uloží se</string>
+    <string name="note_cancel" translatable="false">Zahodit</string>
+    <string name="note_done" translatable="false">Uloženo</string>
+    <string name="note_busy" translatable="false">Mikrofon teď používá jiné diktování</string>
+    <string name="note_no_microphone" translatable="false">Chybí povolení mikrofonu - otevři Whisper++ a povol ho.</string>
+    <string name="note_channel" translatable="false">Hlasové poznámky</string>
+    <string name="note_saved" translatable="false">Poznámka uložena</string>
+    <string name="note_nothing_heard" translatable="false">Poznámka byla prázdná, nic neuloženo</string>
+    <string name="note_waiting" translatable="false">Poznámka čeká v telefonu, odešlu ji později</string>
+    <string name="note_failed" translatable="false">Poznámku se nepodařilo nahrát</string>
+</resources>

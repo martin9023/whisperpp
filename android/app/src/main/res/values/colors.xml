@@ -10,4 +10,6 @@
     <color name="brand_on_primary">#FFFFFFFF</color>
     <color name="brand_surface">#FFFAF9FD</color>
     <color name="brand_on_surface">#FF1A1B20</color>
+    <color name="note_background">#FF141218</color>
+    <color name="note_accent">#FFE5484D</color>
 </resources>

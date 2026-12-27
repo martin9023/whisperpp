@@ -33,19 +33,17 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.github.shekohex.whisperpp.R
-import com.github.shekohex.whisperpp.app.appContainer
 import com.github.shekohex.whisperpp.core.audio.AmplitudeMeter
 import com.github.shekohex.whisperpp.core.audio.AudioRecorder
-import com.github.shekohex.whisperpp.data.RuntimeConfigLoader
-import com.github.shekohex.whisperpp.ime.SttRequestFactory
-import com.github.shekohex.whisperpp.ime.SttTranscriber
+import com.github.shekohex.whisperpp.notes.NoteKeyHandler
+import com.github.shekohex.whisperpp.notes.NoteRecorder
+import com.github.shekohex.whisperpp.notes.transcribeWithSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -81,6 +79,7 @@ class BubbleService : AccessibilityService() {
     /** Poslední pole, do kterého šlo psát (záloha, když findFocus po přepisu nic nenajde). */
     private var lastEditable: AccessibilityNodeInfo? = null
     private var snapAnimator: ValueAnimator? = null
+    private val noteKey by lazy { NoteKeyHandler(this) { rootInActiveWindow?.packageName?.toString() } }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -114,11 +113,17 @@ class BubbleService : AccessibilityService() {
         if (source.isEditable) lastEditable = source
     }
 
-    /** Postranní tlačítko myši (vpřed) = stejné jako ťuk na bublinu. */
-    override fun onKeyEvent(event: KeyEvent?): Boolean {
-        if (event == null || event.keyCode != KeyEvent.KEYCODE_FORWARD) return false
-        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) onTap()
-        return true
+    /**
+     * Postranní tlačítko myši (vpřed) = stejné jako ťuk na bublinu.
+     * Podržená hlasitost dolů = hlasová poznámka, puštění ji uloží a odešle.
+     */
+    override fun onKeyEvent(event: KeyEvent?): Boolean = when (event?.keyCode) {
+        KeyEvent.KEYCODE_FORWARD -> {
+            if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) onTap()
+            true
+        }
+        KeyEvent.KEYCODE_VOLUME_DOWN -> noteKey.onKey(event)
+        else -> false
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -131,6 +136,8 @@ class BubbleService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        isRecording = false
+        noteKey.release()
         recorder?.cancel()
         recorder?.release()
         stopRecordingForeground()
@@ -443,6 +450,7 @@ class BubbleService : AccessibilityService() {
 
     private fun setState(newState: State) {
         state = newState
+        isRecording = newState == State.RECORDING
         if (newState != State.IDLE) stopFlash()
         if (newState == State.RECORDING) watchLevel() else stopLevel()
         applyLook()
@@ -481,6 +489,10 @@ class BubbleService : AccessibilityService() {
     }
 
     private fun startRecording() {
+        if (NoteRecorder.isActive) {
+            toast("Právě nahrávám poznámku")
+            return
+        }
         if (!AudioRecorder.hasPermission(this)) {
             toast("Whisper++ nemá povolený mikrofon - otevři appku a povol ho.")
             return
@@ -515,7 +527,7 @@ class BubbleService : AccessibilityService() {
             }.file
             var result = BubbleView.Look.ERROR
             try {
-                val text = transcribe(file, targetPackage)
+                val text = transcribeWithSettings(this@BubbleService, file, targetPackage)
                 if (text.isBlank()) {
                     report("Nic jsem neslyšel")
                 } else if (insert(text)) {
@@ -530,31 +542,6 @@ class BubbleService : AccessibilityService() {
                 flash(result, if (result == BubbleView.Look.DONE) DONE_MS else ERROR_MS)
             }
         }
-    }
-
-    // ---------------------------------------------------------------- přepis
-
-    private suspend fun transcribe(file: File, targetPackage: String?): String {
-        val c = appContainer
-        c.awaitMigrations(MIGRATIONS_WAIT_MS)
-        val config = RuntimeConfigLoader(
-            dataStore = c.settingsDataStore,
-            repository = c.settingsRepository,
-            hasCredential = { !c.secretsStore.getProviderApiKey(it).isNullOrBlank() },
-        )
-        val snapshot = config.load(targetPackage)
-        val providerId = snapshot.effective.sttProviderId
-        val modelId = snapshot.effective.sttModelId
-        val provider = snapshot.provider(providerId)
-            ?: error("není vybraný poskytovatel přepisu (nastav ho v appce)")
-        val stt = SttTranscriber(this, c.providerFactory)
-        val requests = SttRequestFactory(
-            scriptConversion = stt::scriptConversion,
-            audioMediaType = SttTranscriber.MEDIA_TYPE_WAV,
-            vocabulary = { c.dictionaryRepository.vocabulary.first() },
-        )
-        val request = requests.create(snapshot.prefs, provider, modelId, snapshot.mode.languageCode)
-        return stt.transcribe(file, request).getOrThrow().trim()
     }
 
     // ---------------------------------------------------------------- vložení textu
@@ -677,30 +664,34 @@ class BubbleService : AccessibilityService() {
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
-    private companion object {
-        const val TAG = "WhisperBubble"
-        const val PREFS = "bubble"
+    companion object {
+        /** Bublina má právě mikrofon (hlasová poznámka se jí nesmí plést do nahrávání). */
+        @Volatile
+        var isRecording = false
+            private set
+
+        private const val TAG = "WhisperBubble"
+        private const val PREFS = "bubble"
         /** Nové klíče - staré x/y se ignorují (mohla v nich zůstat pozice vlevo nahoře). */
-        const val KEY_RIGHT = "pos_right"
-        const val KEY_Y_FRACTION = "pos_y_fraction"
-        const val DEFAULT_Y_FRACTION = 0.45f
-        const val BUBBLE_DP = 56
-        const val MIGRATIONS_WAIT_MS = 3_000L
-        const val SYSTEM_UI = "com.android.systemui"
-        const val PULSE_DP = 10
-        const val DONE_MS = 700L
-        const val ERROR_MS = 1_500L
-        const val EDGE_GAP_DP = 4
-        const val SNAP_MS = 220L
-        const val ERROR_CHANNEL_ID = "bubble_errors"
-        const val ERROR_NOTIFICATION_ID = 4712
-        const val ERROR_NOTIFICATION_MS = 60_000L
+        private const val KEY_RIGHT = "pos_right"
+        private const val KEY_Y_FRACTION = "pos_y_fraction"
+        private const val DEFAULT_Y_FRACTION = 0.45f
+        private const val BUBBLE_DP = 56
+        private const val SYSTEM_UI = "com.android.systemui"
+        private const val PULSE_DP = 10
+        private const val DONE_MS = 700L
+        private const val ERROR_MS = 1_500L
+        private const val EDGE_GAP_DP = 4
+        private const val SNAP_MS = 220L
+        private const val ERROR_CHANNEL_ID = "bubble_errors"
+        private const val ERROR_NOTIFICATION_ID = 4712
+        private const val ERROR_NOTIFICATION_MS = 60_000L
         /** Od jaké rychlosti prstu (dp/s) se puštění bere jako hod. */
-        const val FLING_MIN_DP_S = 900
+        private const val FLING_MIN_DP_S = 900
         /** Jak daleko svisle bublina setrvačností doletí (s rychlosti). */
-        const val FLING_PROJECT_S = 0.25f
-        const val FLING_MS = 380L
-        const val INSERT_ATTEMPTS = 4
-        const val INSERT_RETRY_MS = 150L
+        private const val FLING_PROJECT_S = 0.25f
+        private const val FLING_MS = 380L
+        private const val INSERT_ATTEMPTS = 4
+        private const val INSERT_RETRY_MS = 150L
     }
 }

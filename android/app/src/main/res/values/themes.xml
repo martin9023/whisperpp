@@ -125,4 +125,11 @@
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:backgroundDimEnabled">false</item>
     </style>
+
+    <!-- Hlasová poznámka: tmavá obrazovka i nad zámkem, ať je hned vidět, že se nahrává. -->
+    <style name="Theme.WhisperToInput.Note" parent="Theme.WhisperToInput">
+        <item name="android:windowBackground">@color/note_background</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>
