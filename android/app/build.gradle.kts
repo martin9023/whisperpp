@@ -126,4 +126,6 @@ dependencies {
     implementation(libs.quick.transfer.core)
     implementation(libs.gson)
     implementation(libs.compose.markdown)
+    // Předání adresy a tokenu diktafonu do hodinek (modul :wear).
+    implementation(libs.play.services.wearable)
 }

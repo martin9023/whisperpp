@@ -1,3 +1,5 @@
+require 'fileutils'
+
 default_platform(:android)
 
 GITHUB_REPO = ENV["GITHUB_REPO"] || "shekohex/whisperpp"
@@ -118,6 +120,15 @@ def collect_apk_paths(output_dir)
   ABIS.map { |abi| find_apk_for_abi(output_dir, abi) }.compact
 end
 
+# Appka do hodinek (modul :wear) jde do releasu pod stálým jménem; updater telefonu ji ignoruje.
+def collect_watch_apk(output_dir)
+  apk = Dir.glob(File.expand_path("../android/wear/build/outputs/apk/release/*.apk", __dir__)).first
+  UI.user_error!("Chybí APK pro hodinky") unless apk
+  target = File.join(output_dir, "hodinky.apk")
+  FileUtils.cp(apk, target)
+  target
+end
+
 platform :android do
   desc "Build and release a nightly APK"
   lane :nightly do
@@ -176,7 +187,7 @@ platform :android do
 
     sh("gh release delete nightly --yes --cleanup-tag --repo #{GITHUB_REPO} || true")
 
-    assets = apk_paths.map { |p| "\"#{p}\"" }.join(" ")
+    assets = (apk_paths + [collect_watch_apk(output_dir)]).map { |p| "\"#{p}\"" }.join(" ")
     sh("gh release create nightly #{assets} \"#{latest_json_path}\" --repo #{GITHUB_REPO} --target main --title 'Nightly Build' --notes-file nightly_notes.md --prerelease")
   end
 
@@ -233,7 +244,7 @@ platform :android do
     notes = "#{header}\n\n## Changelog\n#{changelog}\n\n#{download_table}"
     File.write("release_notes.md", notes)
 
-    assets = apk_paths.map { |p| "\"#{p}\"" }.join(" ")
+    assets = (apk_paths + [collect_watch_apk(output_dir)]).map { |p| "\"#{p}\"" }.join(" ")
     sh("gh release create #{tag} #{assets} \"#{latest_json_path}\" --repo #{GITHUB_REPO} --title 'Release #{tag}' --notes-file release_notes.md")
 
     sh("gh release delete latest --yes --cleanup-tag --repo #{GITHUB_REPO} || true")

@@ -5,7 +5,7 @@
 - This repo is an Android/Kotlin app under `android/`.
 - Commands assume repo root unless stated.
 - Use Gradle wrapper in `android/gradlew`. From repo root add `-p android` (or run from `android/`); there is no Gradle build at repo root.
-- Module: `:app`.
+- Modules: `:app` (phone), `:wear` (Galaxy Watch voice notes; tests `./android/gradlew :wear:testDebugUnitTest`, CI in `.github/workflows/hodinky.yml`).
 
 ## Build
 
@@ -148,7 +148,7 @@ When the user asks for a new release, follow this protocol:
 ## Dependencies
 
 - Declare versions in `android/gradle/libs.versions.toml` and reference them via `libs.*` in `android/app/build.gradle.kts`.
-- Prefer stable versions; minimize dependency count.
+- Prefer stable versions; minimize dependency count. `:wear` stays dependency-free except Play services Wearable (startup latency).
 - Keep dependency scope minimal (`implementation` vs `testImplementation`).
 
 ## Security

@@ -16,7 +16,7 @@ internal object NoteUploader {
     private const val TAG = "WhisperNote"
     private const val DIR = "poznamky"
     private const val MIN_TIMEOUT_MS = 120_000
-    private const val PATH_SUFFIX = "/v1/audio/transcriptions"
+    internal const val PATH_SUFFIX = "/v1/audio/transcriptions"
     private val mutex = Mutex()
 
     fun files(context: Context) = NoteFiles(File(context.applicationContext.filesDir, DIR))

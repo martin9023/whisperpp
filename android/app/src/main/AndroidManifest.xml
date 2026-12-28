@@ -82,6 +82,21 @@
             android:foregroundServiceType="microphone"
             android:exported="false" />
 
+        <!-- Hodinky (modul :wear) si přes Google Play služby řeknou o adresu a token diktafonu.
+             Zprávu doručí jen od appky se stejným podpisem ve spárovaných hodinkách. -->
+        <service
+            android:name=".notes.WatchConfigService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.REQUEST_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/hodinky/nastaveni"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
+
         <activity
             android:name=".MainActivity"
             android:theme="@style/Theme.WhisperToInput.Starting"

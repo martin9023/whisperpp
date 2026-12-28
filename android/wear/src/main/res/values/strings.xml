@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Hlasová poznámka</string>
+    <string name="starting" translatable="false">Moment…</string>
+    <string name="recording" translatable="false">%1$d:%2$02d</string>
+    <string name="hint" translatable="false">Mluv. Stisk tlačítka uloží.</string>
+    <string name="discard" translatable="false">Zahodit</string>
+    <string name="saved" translatable="false">Uloženo</string>
+    <string name="nothing" translatable="false">Nic se nenahrálo</string>
+    <string name="mic_failed" translatable="false">Mikrofon nejde</string>
+    <string name="mic_silent" translatable="false">Mikrofon je vypnutý</string>
+    <string name="mic_permission" translatable="false">Povol mikrofon</string>
+    <string name="waiting" translatable="false">Neodesláno: %1$d</string>
+    <string name="waiting_reason" translatable="false">Neodesláno: %1$d\n%2$s</string>
+    <string name="service_channel" translatable="false">Nahrávání</string>
+    <string name="error_offline" translatable="false">čekám na síť</string>
+    <string name="error_phone" translatable="false">otevři Whisper++ v telefonu</string>
+    <string name="error_server" translatable="false">chyba serveru %1$d</string>
+</resources>

@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Whisper++"
 include(":app")
+include(":wear")
