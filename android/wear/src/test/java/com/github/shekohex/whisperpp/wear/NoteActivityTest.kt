@@ -6,7 +6,6 @@ import android.app.job.JobScheduler
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.media.AudioRecord
 import android.os.Looper
 import android.os.PowerManager
 import org.junit.After
@@ -35,7 +34,8 @@ class NoteActivityTest {
     @Before
     fun setUp() {
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
-        ShadowAudioRecord.setSourceProvider { Microphone() }
+        val microphone by lazy { Microphone() }
+        ShadowAudioRecord.setSourceProvider { microphone }
     }
 
     @After
@@ -106,9 +106,9 @@ class NoteActivityTest {
         val controller = launch()
         interactive(false)
         controller.pause().stop()
-        pass(1_000)
+        pass(2_000)
         assertEquals(NoteRecorder.State.RECORDING, NoteRecorder.state)
-        Thread.sleep(1_300)
+        Thread.sleep(900)
 
         interactive(true)
         controller.newIntent(Intent()).start().resume()

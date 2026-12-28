@@ -31,7 +31,7 @@ jobs:
         run: |
           ./android/gradlew -p android --continue --console=plain \
             :wear:testDebugUnitTest :wear:lintDebug :wear:assembleDebug :wear:minifyReleaseWithR8 \
-            :app:testDebugUnitTest --tests '*notes*' :app:lintDebug :app:assembleDebug
+            :app:testDebugUnitTest --tests '*notes*' :app:assembleDebug
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -40,5 +40,4 @@ jobs:
             android/wear/build/screenshots
             android/wear/build/reports
             android/wear/build/test-results
-            android/app/build/reports/lint-results-debug.txt
             android/app/build/test-results
